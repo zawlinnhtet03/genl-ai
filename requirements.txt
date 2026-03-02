@@ -1,0 +1,9 @@
+google-adk
+fastapi
+uvicorn[standard]
+python-dotenv
+pydantic
+email-validator
+requests
+beautifulsoup4
+tavily-python
