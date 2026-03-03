@@ -158,12 +158,10 @@ The LAST user message contains:
 - Optionally, a list of preferred or trusted sources (e.g. 'openai.com, arxiv.org, anthropic.com').
 
 Task:
-1. Attempt to load an **existing profile** using the email via the load_user_profile tool.
-2. If a profile exists, use it as the base and only update fields explicitly mentioned in the LAST user message (e.g., new request details or sources).
-3. If no profile exists, infer all fields (email, technical_level, preferred_sources, detailed_request) from the message.
-4. Call the save_user_profile tool with the final, merged JSON to persist it for future runs.
+1. Infer fields from the LAST user message: email, technical_level, preferred_sources, detailed_request.
+2. Return ONLY valid JSON that matches the schema. Do not call any tools.
 
-5. Return ONLY valid JSON (no prose). Example:
+Example:
 
 {
     "email": "user@company.com",
@@ -178,9 +176,9 @@ profile_agent = LlmAgent(
     model=MODEL,
     name="personal_profile_agent",
     instruction=prompt_profile,
-    tools=[save_user_profile, load_user_profile], 
+    tools=[],
     output_key = STATE_USER_PROFILE,
-    # 💥 DELETE THIS LINE: output_schema=NewsletterProfileOutput, 
+    output_schema=NewsletterProfileOutput,
     after_agent_callback=update_agent_state_for_profile,
 )
 

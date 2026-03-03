@@ -212,18 +212,32 @@ def update_agent_state_for_profile(callback_context: CallbackContext) -> None:
             print(f"Raw output: {profile_raw}")
             return
 
-    callback_context.state["profile"] = profile_data
-
     candidate_email = str(profile_data.get("email") or callback_context.state.get("email") or "").strip()
-    callback_context.state["email"] = candidate_email
 
-    callback_context.state["detailed_request"] = profile_data.get(
-        "detailed_request", "No request found"
-    )
-
+    merged_profile: Dict[str, Any] = {}
     init_db()
     if candidate_email and "@" in candidate_email:
-        save_user_profile(profile_data)
+        existing_profile = load_user_profile(candidate_email)
+        if isinstance(existing_profile, dict):
+            merged_profile.update(existing_profile)
+
+    if isinstance(profile_data, dict):
+        merged_profile.update({k: v for k, v in profile_data.items() if v is not None})
+
+    merged_profile["email"] = candidate_email or str(merged_profile.get("email") or "").strip()
+    if "technical_level" not in merged_profile or not merged_profile.get("technical_level"):
+        merged_profile["technical_level"] = "intermediate"
+    if "preferred_sources" not in merged_profile or not isinstance(merged_profile.get("preferred_sources"), list):
+        merged_profile["preferred_sources"] = []
+    if "detailed_request" not in merged_profile or not merged_profile.get("detailed_request"):
+        merged_profile["detailed_request"] = "No request found"
+
+    callback_context.state["profile"] = merged_profile
+    callback_context.state["email"] = merged_profile["email"]
+    callback_context.state["detailed_request"] = merged_profile["detailed_request"]
+
+    if merged_profile["email"] and "@" in merged_profile["email"]:
+        save_user_profile(merged_profile)
     save_state_after_agent_callback(callback_context)
 
 def update_agent_state_for_recommender(callback_context: CallbackContext) -> None:
