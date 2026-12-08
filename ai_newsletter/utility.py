@@ -1,26 +1,23 @@
 import json
 import logging
-import re
-import time
-import uuid
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-import requests
-from bs4 import BeautifulSoup, Comment
-import copy
-from google.adk.agents.callback_context import CallbackContext
-
-import sqlite3
-
-from google.adk.models import LlmResponse
-
 import os
+import re
 import smtplib
-from pathlib import Path
+import sqlite3
+import time
+import unicodedata
+import uuid
 from datetime import datetime
 from email.message import EmailMessage
-import unicodedata
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+
+import requests
+from bs4 import BeautifulSoup, Comment
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.models import LlmResponse
+from google.genai import types
 from tavily import TavilyClient
 
 logger = logging.getLogger(__name__)
@@ -97,8 +94,9 @@ def tavily_search(queries: List[Any]) -> List[Dict[str, Any]]:
     client = TavilyClient(api_key=api_key)
 
     from datetime import datetime, timedelta
-    # Default: only include news from last 30 days
-    cutoff_days = 30
+    # Results older than this are dropped. Keep it in sync with the request window
+    # via SEARCH_LOOKBACK_DAYS (the LLM also puts the date range in each query).
+    cutoff_days = int(os.getenv("SEARCH_LOOKBACK_DAYS", "30"))
     cutoff_date = datetime.now() - timedelta(days=cutoff_days)
 
     for q in queries:
@@ -161,36 +159,53 @@ def tavily_search(queries: List[Any]) -> List[Dict[str, Any]]:
     return results
 
 def save_state_after_agent_callback(callback_context: CallbackContext) -> None:
-    """Persist the current state to a JSON (or TXT) file for debugging."""
+    """Optionally dump session state to disk for debugging (opt-in via AGENT_STATE_DUMP=1)."""
 
-    if 'current_date' not in callback_context.state:
-        callback_context.state['current_date'] = str(datetime.utcnow().date())
+    if "current_date" not in callback_context.state:
+        callback_context.state["current_date"] = str(datetime.utcnow().date())
+
+    if os.getenv("AGENT_STATE_DUMP", "0").lower() not in ("1", "true", "yes"):
+        return
 
     state_dict = callback_context.state.to_dict()
-    print(f"[save_state_after_agent_callback] Current session state keys: {state_dict.keys()}")
+    logger.debug("[state] %s keys: %s", callback_context.agent_name, list(state_dict.keys()))
 
-    filename_base = f"agent_state_{callback_context.agent_name}"
+    dump_dir = Path(os.getenv("AGENT_STATE_DIR", str(Path(__file__).resolve().parent.parent / ".runs")))
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    filename_base = dump_dir / f"agent_state_{callback_context.agent_name}"
     try:
         with open(f"{filename_base}.json", "w", encoding="utf-8") as f:
-            json.dump(state_dict, f, indent=2, ensure_ascii=False)
+            json.dump(state_dict, f, indent=2, ensure_ascii=False, default=str)
     except Exception:
         with open(f"{filename_base}.txt", "w", encoding="utf-8") as f:
             f.write(str(state_dict))
 
 
 def update_agent_state_for_clarification(callback_context):
-    if callback_context.state['request_clarification']:
-        clarifications_needed = callback_context.state['request_clarification'].get('clarifications_needed',[])
-        questions = [item['question'] for item in clarifications_needed]
-        answers = [item['answer'] for item in clarifications_needed if len(item['answer'])>1 ]
-        if len(questions) > 0:
-            if len(answers) >0:
-                n = min(len(questions), len(answers))
-                callback_context.state['formatted_questions'] = 'Based on your input, the updated request is: ' + callback_context.state['request_clarification'].get('detailed_request','')
-            else:
-                callback_context.state["formatted_questions"] = [
-                    f"Question {q}\n " for q in questions
-                ]
+    clarification = callback_context.state.get("request_clarification")
+    if isinstance(clarification, str):
+        try:
+            clarification = safe_json_loads(clarification)
+        except Exception:
+            clarification = None
+    if not isinstance(clarification, dict):
+        return
+
+    clarifications_needed = clarification.get("clarifications_needed", []) or []
+    questions = [item.get("question", "") for item in clarifications_needed if isinstance(item, dict)]
+    answers = [
+        item.get("answer", "")
+        for item in clarifications_needed
+        if isinstance(item, dict) and len(str(item.get("answer") or "")) > 1
+    ]
+    if len(questions) > 0:
+        if len(answers) > 0:
+            callback_context.state["formatted_questions"] = (
+                "Based on your input, the updated request is: " + clarification.get("detailed_request", "")
+            )
+        else:
+            callback_context.state["formatted_questions"] = [f"Question {q}\n " for q in questions]
+
 
 def update_agent_state_for_profile(callback_context: CallbackContext) -> None:
     """
@@ -212,7 +227,11 @@ def update_agent_state_for_profile(callback_context: CallbackContext) -> None:
             print(f"Raw output: {profile_raw}")
             return
 
-    candidate_email = str(profile_data.get("email") or callback_context.state.get("email") or "").strip()
+    # Prefer the recipient supplied by the caller (API/CLI state) over the model's guess,
+    # which tends to echo the example address from the prompt.
+    state_email = str(callback_context.state.get("email") or "").strip()
+    llm_email = str(profile_data.get("email") or "").strip()
+    candidate_email = state_email if "@" in state_email else llm_email
 
     merged_profile: Dict[str, Any] = {}
     init_db()
@@ -289,13 +308,20 @@ def update_agent_state_for_recommender(callback_context: CallbackContext) -> Non
 
 
 def update_agent_state_planner(callback_context: CallbackContext):
-    if callback_context.state['plan']:
-        callback_context.state["search_queries"] = callback_context.state['plan'].get('search_queries',[])
-        prompts = callback_context.state['plan'].get('task_delegation_plan',{})
-        callback_context.state['executive_summary_agent_prompt'] = prompts.get('executive_summary_agent','')
-        callback_context.state['section_outline'] = callback_context.state['plan'].get('section_outline',{})
-    
+    plan = callback_context.state.get("plan")
+    if isinstance(plan, str):
+        try:
+            plan = safe_json_loads(plan)
+        except Exception:
+            plan = None
+    if isinstance(plan, dict):
+        callback_context.state["search_queries"] = plan.get("search_queries", [])
+        prompts = plan.get("task_delegation_plan", {}) or {}
+        callback_context.state["executive_summary_agent_prompt"] = prompts.get("executive_summary_agent", "")
+        callback_context.state["section_outline"] = plan.get("section_outline", {})
+
     save_state_after_agent_callback(callback_context)
+
 
 
 # for fetch web pages
@@ -364,6 +390,9 @@ def fetch_page_details(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     requests to retrieve each page, then parses its HTML content to
     extract useful metadata.
 
+    Only MAX_PAGES pages are fetched per run so the summarizer's single JSON
+    response can stay inside its token budget.
+
     Returns a dictionary with the value having a list of dictionaries, each containing:
 
       - topic: the topic/category associated with the page  
@@ -394,6 +423,11 @@ def fetch_page_details(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     results: List[Dict[str, Any]] = []
 
+    max_pages = int(os.getenv("MAX_PAGES", "8"))
+    if isinstance(pages, list) and len(pages) > max_pages:
+        logger.info("Capping page fetches at %d (received %d)", max_pages, len(pages))
+        pages = pages[:max_pages]
+
     for page in pages:
         topic = page.get("topic")
         title = page.get("title")
@@ -404,7 +438,7 @@ def fetch_page_details(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             resp = requests.get(url, timeout=5)
             resp.raise_for_status()
             final_url = resp.url
-        except:
+        except Exception:
             # unreachable
             # results.append({
             #     "topic": topic,
@@ -432,6 +466,10 @@ def fetch_page_details(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             page_title = str(page_title_tag.string).strip() if page_title_tag and page_title_tag.string else None
             main_text = extract_main_content(soup, page_title=page_title)
             summary = str(main_text[:1000])
+            # Truncate: the summarizer gets one prompt per run, so an unbounded
+            # full_text per page quickly exhausts the context and output budget.
+            max_chars = int(os.getenv("MAX_PAGE_CHARS", "8000"))
+            full_text = main_text[:max_chars]
 
             results.append(
                 {
@@ -443,7 +481,7 @@ def fetch_page_details(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     "canonical_url": canonical_url,
                     "page_title": page_title,
                     "summary": summary,
-                    "full_text": main_text,
+                    "full_text": full_text,
                 }
             )
         except Exception as e:
@@ -462,6 +500,77 @@ def fetch_page_details(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             # })
 
     return results
+
+
+def skip_without_feedback(callback_context: CallbackContext):
+    """FeedbackAgent only runs when there is real feedback to process.
+
+    Returning Content from a before_agent_callback skips the agent entirely, so a
+    normal newsletter request no longer gets treated as feedback.
+    """
+    if str(callback_context.state.get("user_feedback") or "").strip():
+        return None
+
+    profile = callback_context.state.get("profile") or {}
+    text = json.dumps(profile, ensure_ascii=False) if isinstance(profile, dict) else str(profile)
+    return types.Content(role="model", parts=[types.Part.from_text(text=text)])
+
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+
+def guard_newsletter_request(callback_context: CallbackContext):
+    """Entry check: the pipeline only runs for a real request with a known recipient.
+
+    Returns assistant Content (which skips the whole pipeline) instead of raising,
+    so the UI shows a short prompt asking for what is missing rather than a stack
+    trace. The recipient must never fall back to the prompt's `user@example.com`.
+    """
+    min_words = int(os.getenv("MIN_REQUEST_WORDS", "3"))
+    state = callback_context.state
+
+    request = str(state.get("detailed_request") or "").strip()
+    user_content = getattr(callback_context, "user_content", None)
+    parts = getattr(user_content, "parts", None) or []
+    message = " ".join(part.text for part in parts if getattr(part, "text", None)).strip()
+
+    candidate = request or message
+    words = [w for w in candidate.split() if any(ch.isalnum() for ch in w)]
+
+    email = str(state.get("email") or "").strip()
+    if "@" not in email:
+        match = EMAIL_RE.search(candidate)
+        if match:
+            email = match.group(0)
+            state["email"] = email
+
+    # Optional configured default recipient, so the UI doesn't have to ask every turn.
+    if "@" not in email:
+        fallback = str(os.getenv("NEWSLETTER_TO_EMAIL") or "").strip()
+        if "@" in fallback:
+            email = fallback
+            state["email"] = email
+
+    has_request = len(words) >= min_words
+    has_email = "@" in email
+
+    if has_request and has_email:
+        return None
+
+    missing = []
+    if not has_request:
+        missing.append(f"what the newsletter should cover (at least {min_words} words)")
+    if not has_email:
+        missing.append("the recipient email address")
+
+    prompt = (
+        "I didn't start a newsletter run. Please send "
+        + " and ".join(missing)
+        + ".\n\nExample: `me@example.com — AI agent frameworks, past 14 days`"
+    )
+    logger.info("Guard skipped the run: missing %s", ", ".join(missing))
+    return types.Content(role="model", parts=[types.Part.from_text(text=prompt)])
+
 
 
 def planner_before_agent_callback(callback_context: CallbackContext) -> None:
@@ -485,21 +594,27 @@ def planner_before_agent_callback(callback_context: CallbackContext) -> None:
         )
 
 def writer_before_agent_callback(callback_context):
-    """
-    Guard before writer agent: ensure executive summary is done.
-    """
-    state_dict = callback_context.state.to_dict()
-    print(
-        f"[writer_before_agent_callback] Current session state: {state_dict.keys()}"
-    )
+    """Guard + metrics for the writer.
 
-    executive_summary = callback_context.state.get("executive_summary", {})
-    executive_summary_done = executive_summary.get('summary_done', False)
+    - ensures the executive summary finished (raises to pause the pipeline otherwise)
+    - increments loop iteration and stashes start_time for latency measurement
+    """
+    state = callback_context.state
 
-    if executive_summary_done:
-        print("Executive summary is done. Good for writing agent!")
-    else:
+    executive_summary = state.get("executive_summary", {})
+    if isinstance(executive_summary, str):
+        try:
+            executive_summary = safe_json_loads(executive_summary)
+        except Exception:
+            executive_summary = {}
+    if not (isinstance(executive_summary, dict) and executive_summary.get("summary_done", False)):
         raise RuntimeError("Pipeline paused: executive summary is still pending!")
+
+    state["loop_iteration"] = int(state.get("loop_iteration", 0)) + 1
+    metrics = state.setdefault("metrics", {})
+    writer_metrics = metrics.setdefault("NewsletterWriter", {})
+    writer_metrics["iteration"] = state["loop_iteration"]
+    writer_metrics["start_time"] = time.time()
 
 def prepare_verify_pairs(callback_context):
     state = callback_context.state
@@ -564,15 +679,10 @@ def prepare_verify_pairs(callback_context):
     return None
 
 
-def after_agent_callback_save_md(callback_context: CallbackContext) -> None:
-    """
-    Build a Markdown newsletter from `state['newsletter_updated']`
-    and write it to disk, plus store the MD text in state.
-    """
-    out = callback_context.state.get("newsletter_updated")
-
-    if not isinstance(out, dict):
-        return
+def newsletter_dict_to_markdown(out: Dict[str, Any]) -> str:
+    """Render a newsletter dict (`newsletter_updated` / `newsletter_result`) as Markdown."""
+    if not isinstance(out, dict) or not out:
+        return ""
 
     md_lines: List[str] = []
 
@@ -605,19 +715,30 @@ def after_agent_callback_save_md(callback_context: CallbackContext) -> None:
     md_lines.append(_to_text(out.get("call_to_action")) + "\n")
 
     md_text = "\n".join(md_lines)
+    return md_text
+
+
+def after_agent_callback_save_md(callback_context: CallbackContext) -> None:
+    """Render `state['newsletter_updated']` to Markdown, persist it and expose it in state."""
+    md_text = newsletter_dict_to_markdown(callback_context.state.get("newsletter_updated"))
+    if not md_text:
+        return
 
     try:
         session_id = callback_context._invocation_context.session.id
     except Exception:
         session_id = "local"
 
+    output_dir = Path(
+        os.getenv("NEWSLETTER_OUTPUT_DIR", str(Path(__file__).resolve().parent.parent / "newsletters"))
+    )
     ts = int(time.time())
-    filename = f"newsletter_{session_id}_{ts}.md"
+    filename = output_dir / f"newsletter_{session_id}_{ts}.md"
 
     try:
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write(md_text)
-        callback_context.state["newsletter_md_path"] = filename
+        output_dir.mkdir(parents=True, exist_ok=True)
+        filename.write_text(md_text, encoding="utf-8")
+        callback_context.state["newsletter_md_path"] = str(filename)
     except Exception as e:
         callback_context.state["newsletter_md_error"] = str(e)
 
@@ -716,7 +837,7 @@ def apply_verification_updates(
     uuid_index: Dict[str, List[Tuple[str, int, Dict[str, Any]]]] = {}
     for key in section_keys_with_items:
         items = updated.get(key)
-        if not isinstance(items, List):
+        if not isinstance(items, list):
             continue
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
@@ -1117,7 +1238,7 @@ def init_db() -> None:
 
     conn.commit()
     conn.close()
-    print("✅ SQLite initialized at:", DB_PATH)
+    logger.debug("SQLite initialized at: %s", DB_PATH)
 
 
 def get_db() -> sqlite3.Connection:
@@ -1167,9 +1288,11 @@ def load_user_profile(email: str) -> Dict[str, Any]:
 
 
 def save_user_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
-    email = profile.get("email")
+    email = profile.get("email") if isinstance(profile, dict) else None
     if not email:
-        raise ValueError("Profile must contain 'email'")
+        # Never fail a whole run because the model omitted the email; report it instead.
+        logger.warning("save_user_profile skipped: profile has no 'email' (%r)", profile)
+        return {"ok": False, "error": "missing_email"}
 
     with get_db() as conn:
         conn.execute(
@@ -1221,22 +1344,8 @@ def save_article_for_user(user_email: str, article: Dict[str, Any]) -> None:
             ),
         )
 
-def writer_before_agent_callback(callback_context: CallbackContext):
-    """
-    Called before NewsletterWriter runs.
-    - Increments loop iteration
-    - Stashes start_time for latency measurement
-    """
-    state = callback_context.state
-
-    # Track loop iteration (used by LoopAgent logic / verifier)
-    state["loop_iteration"] = int(state.get("loop_iteration", 0)) + 1
-
-    metrics = state.setdefault("metrics", {})
-    writer_metrics = metrics.setdefault("NewsletterWriter", {})
-
-    writer_metrics["iteration"] = state["loop_iteration"]
-    writer_metrics["start_time"] = time.time()
+# NOTE: `writer_before_agent_callback` used to be defined again here (it shadowed the
+# guard version above). It is merged into a single definition near the writer helpers.
 
 
 def writer_after_agent_callback(callback_context: CallbackContext):
@@ -1685,7 +1794,7 @@ def send_newsletter_email(to_email: str, subject: str, newsletter_json: dict) ->
     try:
         html_safe = _sanitize_html_for_email(html)
         # html_safe = html
-    except Exception as e:
+    except Exception:
         logger.exception("Failed to sanitize HTML")
         html_safe = html or ""
 
@@ -1698,8 +1807,10 @@ def send_newsletter_email(to_email: str, subject: str, newsletter_json: dict) ->
             print("To:", to_email)
             print("Subject:", subject)
 
-            debug_dir = Path("debug_newsletters")
-            debug_dir.mkdir(exist_ok=True)
+            debug_dir = Path(
+                os.getenv("NEWSLETTER_DEBUG_DIR", str(Path(__file__).resolve().parent.parent / "debug_newsletters"))
+            )
+            debug_dir.mkdir(parents=True, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             fname = debug_dir / f"newsletter_{ts}.html"
             fname.write_text(html_safe, encoding="utf-8")
@@ -1721,7 +1832,7 @@ def send_newsletter_email(to_email: str, subject: str, newsletter_json: dict) ->
     port = int(os.getenv("SMTP_PORT", "587"))
     user = os.getenv("SMTP_USER", "")
     password = os.getenv("SMTP_PASS", "")
-    from_email = os.getenv("NEWSLETTER_FROM_EMAIL", user)
+    from_email = os.getenv("NEWSLETTER_FROM_EMAIL") or user
 
     if not all([host, port, user, password, from_email]):
         # Return config error rather than raising
@@ -1744,10 +1855,15 @@ def send_newsletter_email(to_email: str, subject: str, newsletter_json: dict) ->
     msg.add_alternative(html_safe, subtype="html")
 
     try:
-        with smtplib.SMTP(host, port, timeout=60) as server:
-            server.starttls()
-            server.login(user, password)
-            server.send_message(msg)
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=60) as server:
+                server.login(user, password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=60) as server:
+                server.starttls()
+                server.login(user, password)
+                server.send_message(msg)
         return {"status": "sent", "message_id": "smtp-send_message"}
     except smtplib.SMTPAuthenticationError as e:
         logger.exception("SMTP auth error")

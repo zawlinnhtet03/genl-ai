@@ -1,42 +1,32 @@
-import json
-import sys
-import uuid
 import logging
+import os
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-# --- Load .env from the project root (news-mas2/.env) ---
-# This is critical: adk web does this automatically, but we must do it manually.
+# --- Load .env from the project root ---
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 try:
     from dotenv import load_dotenv
+
     load_dotenv(PROJECT_ROOT / ".env")
-    print(f"✅ Loaded .env from {PROJECT_ROOT / '.env'}")
-except ImportError:
-    # Fallback: manually parse .env if python-dotenv is not installed
-    import os
+except ModuleNotFoundError:  # pragma: no cover - dotenv is a declared dependency
     env_path = PROJECT_ROOT / ".env"
     if env_path.exists():
         for line in env_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
-            if not line or line.startswith("#"):
+            if not line or line.startswith("#") or "=" not in line:
                 continue
-            if "=" in line:
-                key, _, value = line.partition("=")
-                key = key.strip()
-                value = value.strip().strip('"').strip("'")
-                os.environ.setdefault(key, value)
-        print(f"✅ Loaded .env (fallback) from {env_path}")
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 
-# Ensure the AI_Newsletter package is importable.
-sys.path.insert(0, str(PROJECT_ROOT))
-
-from AI_Newsletter.utility import update_run_status, get_run_status, init_db  # noqa: E402
+from .runner import run_pipeline
+from .utility import get_run_status, init_db, update_run_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -77,7 +67,9 @@ class MasSubmissionPayload(BaseModel):
 #  Background ADK runner — runs as an asyncio task in uvicorn's event loop
 # ---------------------------------------------------------------------------
 
-_run_logs = {}
+_run_logs: Dict[str, List[Dict[str, Any]]] = {}
+MAX_TRACKED_RUNS = int(os.getenv("MAX_TRACKED_RUNS", "50"))
+
 
 
 def _to_jsonable(value: Any) -> Any:
@@ -113,7 +105,7 @@ def append_run_log(
     global _run_logs
     current_logs = _run_logs.setdefault(run_id, [])
     event_index = len(current_logs) + 1
-    _run_logs.setdefault(run_id, []).append(
+    current_logs.append(
         {
             "event_id": event_index,
             "kind": kind,
@@ -124,6 +116,11 @@ def append_run_log(
             "payload": _to_jsonable(payload),
         }
     )
+
+    # Bound memory: keep only the most recently started runs.
+    if len(_run_logs) > MAX_TRACKED_RUNS:
+        for stale_run in [rid for rid in _run_logs if rid != run_id][: len(_run_logs) - MAX_TRACKED_RUNS]:
+            _run_logs.pop(stale_run, None)
 
 
 def extract_trace_entries(event: Any) -> List[Dict[str, Any]]:
@@ -210,11 +207,7 @@ def extract_trace_entries(event: Any) -> List[Dict[str, Any]]:
     return entries
 
 async def run_adk_agent_async(run_id: str, state_data: dict):
-    """
-    Runs the full ADK root_agent pipeline as a background asyncio task.
-    This shares uvicorn's event loop, so all async ADK calls work correctly.
-    """
-    global _run_logs
+    """Run the ADK root_agent pipeline as a background task on uvicorn's event loop."""
     _run_logs[run_id] = []
     append_run_log(
         run_id,
@@ -223,103 +216,32 @@ async def run_adk_agent_async(run_id: str, state_data: dict):
         kind="system",
         label="Lifecycle",
     )
-    
+
+    def on_event(event: Any) -> None:
+        for trace_entry in extract_trace_entries(event):
+            append_run_log(
+                run_id,
+                trace_entry.get("agent", "AI Agent"),
+                trace_entry.get("message", ""),
+                kind=trace_entry.get("kind", "event"),
+                label=trace_entry.get("label"),
+                payload=trace_entry.get("payload"),
+            )
+
     try:
         update_run_status(run_id, "processing")
-        logger.info(f"[{run_id}] Starting ADK root_agent...")
-        append_run_log(
-            run_id,
-            "System",
-            "Status changed to processing.",
-            kind="system",
-            label="Lifecycle",
-        )
+        append_run_log(run_id, "System", "Status changed to processing.", kind="system", label="Lifecycle")
+        logger.info("[%s] Starting ADK root_agent...", run_id)
 
-        # Import via the package so relative imports inside agent.py work
-        from AI_Newsletter.agent import root_agent
-        from google.adk.runners import Runner
-        from google.adk.sessions import InMemorySessionService
-        from google.genai import types
+        result = await run_pipeline(state_data, run_id=run_id, on_event=on_event)
 
-        APP_NAME = "AI_Newsletter"
-        USER_ID = state_data.get("email", "web_user")
-        SESSION_ID = run_id
-
-        session_service = InMemorySessionService()
-        runner = Runner(
-            agent=root_agent,
-            app_name=APP_NAME,
-            session_service=session_service,
-        )
-
-        # Create session with initial state from the web form
-        await session_service.create_session(
-            app_name=APP_NAME,
-            user_id=USER_ID,
-            session_id=SESSION_ID,
-            state=state_data,
-        )
-
-        # Build the user message from the detailed request
-        user_message = state_data.get("detailed_request", "Generate newsletter")
-        content = types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=user_message)],
-        )
-
-        # Run the agent and collect the final response
-        final_response_text = ""
-        async for event in runner.run_async(
-            user_id=USER_ID,
-            session_id=SESSION_ID,
-            new_message=content,
-        ):
-            agent_name = getattr(event, "agent_name", "AI Agent")
-            trace_entries = extract_trace_entries(event)
-            for trace_entry in trace_entries:
-                append_run_log(
-                    run_id,
-                    trace_entry.get("agent", agent_name),
-                    trace_entry.get("message", ""),
-                    kind=trace_entry.get("kind", "event"),
-                    label=trace_entry.get("label"),
-                    payload=trace_entry.get("payload"),
-                )
-            
-            if event.is_final_response():
-                if event.content and event.content.parts:
-                    for part in event.content.parts:
-                        if part.text:
-                            final_response_text += part.text
-
-            logger.info(f"[{run_id}] {agent_name}: captured {len(trace_entries)} trace event(s)")
-
-        # Try to get the markdown from session state
-        updated_session = await session_service.get_session(
-            app_name=APP_NAME,
-            user_id=USER_ID,
-            session_id=SESSION_ID,
-        )
-
-        newsletter_md = ""
-        if updated_session and updated_session.state:
-            newsletter_md = updated_session.state.get("newsletter_md_text", "")
-
-        if not newsletter_md:
-            newsletter_md = final_response_text or "No newsletter content generated. Check logs."
-
+        newsletter_md = result.get("newsletter_md") or "No newsletter content generated. Check logs."
         update_run_status(run_id, "completed", newsletter_md)
-        append_run_log(
-            run_id,
-            "System",
-            "Run completed successfully.",
-            kind="system",
-            label="Lifecycle",
-        )
-        logger.info(f"[{run_id}] ADK pipeline completed successfully.")
+        append_run_log(run_id, "System", "Run completed successfully.", kind="system", label="Lifecycle")
+        logger.info("[%s] ADK pipeline completed successfully.", run_id)
 
     except Exception as e:
-        logger.error(f"[{run_id}] ADK pipeline failed: {e}", exc_info=True)
+        logger.error("[%s] ADK pipeline failed: %s", run_id, e, exc_info=True)
         append_run_log(
             run_id,
             "System",
@@ -426,11 +348,19 @@ def get_logs(run_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-#  Entry point — just run: python bridge_api.py
+#  Entry points: `genl-api`, `python -m ai_newsletter.bridge_api`, uvicorn
 # ---------------------------------------------------------------------------
 
-if __name__ == "__main__":
+def main() -> None:
     import uvicorn
-    print("🚀 Starting AI Newsletter Bridge API on http://localhost:8001")
-    # reload=False so that file changes don't kill running agent tasks
-    uvicorn.run("bridge_api:app", host="0.0.0.0", port=8001, reload=False)
+
+    host = os.getenv("BRIDGE_API_HOST", "127.0.0.1")
+    port = int(os.getenv("BRIDGE_API_PORT", "8001"))
+    print(f"🚀 Starting AI Newsletter Bridge API on http://{host}:{port}")
+    # reload=False so file changes don't kill running agent tasks
+    uvicorn.run(app, host=host, port=port, reload=False)
+
+
+if __name__ == "__main__":
+    main()
+

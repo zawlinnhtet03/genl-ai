@@ -1,7 +1,8 @@
 # AI_Newsletter/vectors.py
-import chromadb
-from typing import List, Dict, Any
 from pathlib import Path
+from typing import Any, Dict, List
+
+import chromadb
 
 CHROMA_PATH = Path(__file__).parent / "chroma_store"
 client = chromadb.PersistentClient(path=str(CHROMA_PATH))

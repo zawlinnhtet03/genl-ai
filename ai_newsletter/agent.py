@@ -1,26 +1,25 @@
-from google.adk.agents import SequentialAgent, ParallelAgent, LoopAgent
-from google.adk.tools.tool_context import ToolContext
-
 import logging
+
+from google.adk.agents import LoopAgent, SequentialAgent
 
 # Import the setup function
 from .logger_config import setup_file_logging
+
 setup_file_logging(logging.DEBUG) # Call it first thing to start logging
 
 from .newsletter_agents import (
-    profile_agent,
-    planner_agent,
-    historical_recommender_agent, # Added
-    feedback_agent,               # Added
-    executive_search_agent,
-    executive_fetch_agent,
-    executive_summary_agent,
     NewsletterWriter,
+    executive_fetch_agent,
+    executive_search_agent,
+    executive_summary_agent,
+    feedback_agent,  # Added
+    historical_recommender_agent,  # Added
+    newsletter_dispatcher,
+    planner_agent,
+    profile_agent,
     verification_agent,
-    newsletter_dispatcher
 )
-
-from .utility import init_db
+from .utility import guard_newsletter_request, init_db
 
 # --- 0. Initialize the database for profiles
 init_db()
@@ -64,6 +63,7 @@ newsletter_writing_verifcation_pipeline_agent = LoopAgent(
 # Goal: Orchestrate the entire flow, ending with the feedback loop.
 root_agent = SequentialAgent(
     name="AI_Newsletter_Agent",
+    before_agent_callback=guard_newsletter_request,
     sub_agents=[
         # PHASE 1: Planning and Topic Refinement
         planning_pipeline,

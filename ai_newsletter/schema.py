@@ -1,5 +1,7 @@
 from typing import List, Literal, Optional
-from pydantic import BaseModel, AnyUrl, Field
+
+from pydantic import BaseModel, Field
+
 
 class NewsletterProfileOutput(BaseModel):
     email: str = Field(

@@ -1,32 +1,39 @@
-from google.adk.agents import LlmAgent
-from google.adk.tools.tool_context import ToolContext
-from google.adk.models.lite_llm import LiteLlm, LiteLLMClient
 import asyncio
 import os
 import random
+from typing import Any
 
-from .utility import (save_state_after_agent_callback, 
-                      update_agent_state_for_clarification,
-                      update_agent_state_for_profile,
-                      fetch_page_details, 
-                      update_agent_state_planner,
-                      writer_before_agent_callback,
-                      prepare_verify_pairs,
-                      apply_verification_updates,
-                      save_user_profile,
-                      save_search_results,
-                      create_uuid_for_search_results,
-                      load_user_profile,         
-                      semantic_search_articles,  
-                      parse_feedback,              
-                      send_newsletter_email,
-                      update_agent_state_for_recommender,
-                      writer_before_agent_callback, 
-                      writer_after_agent_callback,
-                      tavily_search
-                      )
-from .schema import SummaryOutput, NewsletterSections, clarifications_needed, NewsletterOutput, NewsletterProfileOutput
+from google.adk.agents import LlmAgent
+from google.adk.models.lite_llm import LiteLlm, LiteLLMClient
+from google.adk.tools.tool_context import ToolContext
+
 from .prompt import PLANNER_PROMPT, WRITER_INSTRUCTION
+from .schema import NewsletterProfileOutput, NewsletterSections, SummaryOutput, clarifications_needed
+from .utility import (
+    apply_verification_updates,
+    create_uuid_for_search_results,
+    fetch_page_details,
+    parse_feedback,
+    prepare_verify_pairs,
+    save_search_results,
+    save_state_after_agent_callback,
+    save_user_profile,
+    semantic_search_articles,
+    send_newsletter_email,
+    skip_without_feedback,
+    tavily_search,
+    update_agent_state_for_clarification,
+    update_agent_state_for_profile,
+    update_agent_state_for_recommender,
+    update_agent_state_planner,
+    writer_after_agent_callback,
+    writer_before_agent_callback,
+)
+
+
+class EmptyModelResponse(Exception):
+    """Raised when a model returns STOP with no text and no tool call."""
+
 
 class RetryingLiteLLMClient(LiteLLMClient):
     def __init__(
@@ -56,17 +63,41 @@ class RetryingLiteLLMClient(LiteLLMClient):
         self._min_delay_s = float(min_delay_s)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
 
+    @staticmethod
+    def _reject_empty_response(response) -> None:
+        """Treat "STOP with nothing but whitespace and no tool call" as retryable.
+
+        ADK raises MODEL_RETURNED_NO_CONTENT for those responses; Gemini/LiteLLM
+        occasionally produce them, and a second call usually returns content.
+        """
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            return
+        choice = choices[0]
+        message = getattr(choice, "message", None)
+        if message is None:
+            return
+        if getattr(message, "tool_calls", None):
+            return
+        finish_reason = getattr(choice, "finish_reason", None)
+        if finish_reason not in (None, "stop"):
+            return
+        if not str(getattr(message, "content", "") or "").strip():
+            raise EmptyModelResponse("empty content with finish_reason=stop")
+
     async def acompletion(self, model, messages, tools, **kwargs):
         last_exc: Exception | None = None
         for attempt in range(self._num_retries + 1):
             try:
                 async with self._semaphore:
-                    return await super().acompletion(
+                    response = await super().acompletion(
                         model=model,
                         messages=messages,
                         tools=tools,
                         **kwargs,
                     )
+                self._reject_empty_response(response)
+                return response
             except Exception as e:
                 last_exc = e
                 if attempt >= self._num_retries:
@@ -80,6 +111,17 @@ class RetryingLiteLLMClient(LiteLLMClient):
                     or "code\":\"1300\"" in str(e)
                 )
 
+                # Auth/config errors will never succeed on retry — fail fast.
+                non_retryable = (
+                    e.__class__.__name__
+                    in {"AuthenticationError", "PermissionDeniedError", "BadRequestError", "NotFoundError"}
+                    or "401" in str(e)
+                    or "403" in str(e)
+                    or "invalid api key" in str(e).lower()
+                )
+                if non_retryable:
+                    raise
+
                 delay = min(self._max_delay_s, self._base_delay_s * (2**attempt))
                 if is_rate_limit:
                     delay = max(delay, self._base_delay_s)
@@ -91,28 +133,62 @@ class RetryingLiteLLMClient(LiteLLMClient):
         raise last_exc  # type: ignore[misc]
 
 
-MODEL = LiteLlm(
-    model=os.getenv("DEFAULT_MODEL", "mistral/mistral-small-latest"),
-    api_key=os.getenv("MISTRAL_API_KEY", ""),
+DEFAULT_MODEL_NAME = os.getenv("DEFAULT_MODEL", "mistral/mistral-small-latest")
+
+
+def _build_model(
+    *,
+    temperature: float,
+    max_tokens: int,
+    api_key_env: str | None = None,
+    thinking_budget: int | None = None,
+) -> LiteLlm:
+    """Build a LiteLlm model.
+
+    `api_key` is forwarded only when it is actually configured; otherwise litellm
+    falls back to the provider's own env var (MISTRAL_API_KEY, GEMINI_API_KEY, ...).
+    `thinking_budget=0` disables Gemini 2.5 reasoning, whose tokens otherwise eat
+    the same max_tokens budget as the JSON answer.
+    """
+    kwargs: dict[str, Any] = {
+        "model": DEFAULT_MODEL_NAME,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "llm_client": RetryingLiteLLMClient(),
+    }
+    if thinking_budget is not None and DEFAULT_MODEL_NAME.startswith("gemini/"):
+        kwargs["thinking_budget"] = thinking_budget
+    api_key = os.getenv("LLM_API_KEY") or (os.getenv(api_key_env, "") if api_key_env else "")
+    if api_key:
+        kwargs["api_key"] = api_key
+    return LiteLlm(**kwargs)
+
+
+MODEL = _build_model(
     temperature=float(os.getenv("DEFAULT_TEMPERATURE", "0.4")),
     max_tokens=int(os.getenv("DEFAULT_MAX_TOKENS", "2048")),
-    llm_client=RetryingLiteLLMClient(),
+    api_key_env="MISTRAL_API_KEY",
 )
 
-MODEL_WRITER = LiteLlm(
-    model=os.getenv("DEFAULT_MODEL", "mistral/mistral-small-latest"),
-    api_key=os.getenv("MISTRAL_API_KEY", ""),
+MODEL_WRITER = _build_model(
     temperature=float(os.getenv("WRITER_TEMPERATURE", os.getenv("DEFAULT_TEMPERATURE", "0.2"))),
     max_tokens=int(os.getenv("WRITER_MAX_TOKENS", "2200")),
-    llm_client=RetryingLiteLLMClient(),
+    api_key_env="MISTRAL_API_KEY",
 )
 
-MODEL_PLANNER = LiteLlm(
-    model=os.getenv("DEFAULT_MODEL", "mistral/mistral-small-latest"),
-    api_key=os.getenv("MISTRAL_API_KEY", ""),
+MODEL_PLANNER = _build_model(
     temperature=float(os.getenv("PLANNER_TEMPERATURE", os.getenv("DEFAULT_TEMPERATURE", "0.3"))),
     max_tokens=int(os.getenv("PLANNER_MAX_TOKENS", os.getenv("DEFAULT_MAX_TOKENS", "2048"))),
-    llm_client=RetryingLiteLLMClient(),
+    api_key_env="MISTRAL_API_KEY",
+)
+
+# Summarizing N pages returns one large JSON array, so it needs its own budget;
+# Gemini thinking is disabled for this mechanical task to keep tokens for the answer.
+MODEL_SUMMARY = _build_model(
+    temperature=float(os.getenv("SUMMARY_TEMPERATURE", "0.2")),
+    max_tokens=int(os.getenv("SUMMARY_MAX_TOKENS", "8192")),
+    api_key_env="MISTRAL_API_KEY",
+    thinking_budget=int(os.getenv("SUMMARY_THINKING_BUDGET", "0")),
 )
 
 # --- Shared State Keys ---
@@ -334,7 +410,7 @@ executive_fetch_agent = LlmAgent(
 
 executive_summary_agent = LlmAgent(
     name="executive_summary_agent",
-    model=MODEL,
+    model=MODEL_SUMMARY,
     instruction="""
         Today is {current_date?}
         {executive_summary_agent_prompt?}
@@ -489,4 +565,5 @@ Steps:
 If no meaningful feedback is present, just return the unchanged profile.
 """,
     output_key=STATE_USER_PROFILE,
+    before_agent_callback=skip_without_feedback,
 )
