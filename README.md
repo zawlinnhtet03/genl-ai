@@ -14,6 +14,88 @@ dispatcher               JSON → HTML email (SMTP or demo file)
 feedback_agent           turns free-text feedback into profile updates
 ```
 
+## Quick start (test in ~5 minutes)
+
+**0. Install `uv`** (one time): https://docs.astral.sh/uv/getting-started/installation/
+No Python needed beforehand — `uv` downloads Python 3.13 for you.
+
+**1. Install dependencies** (from the repo root):
+
+```bash
+uv sync
+```
+
+**2. Activate the virtualenv** (only needed if you run `adk`/`python` directly):
+
+```bash
+# macOS / Linux
+source .venv/bin/activate
+
+# Windows (cmd)
+.venv\Scripts\activate
+# Windows (PowerShell)
+.venv\Scripts\Activate.ps1
+```
+
+**3. Create `.env` and fill in the keys:**
+
+```bash
+cp .env.example .env        # macOS / Linux
+copy .env.example .env      # Windows
+```
+
+Minimum required values in `.env`:
+
+```ini
+# --- LLM (Google AI Studio key: https://aistudio.google.com/apikey) ---
+DEFAULT_MODEL=gemini/gemini-2.5-flash
+GOOGLE_API_KEY=AIza...your-key
+
+# --- Web search (free key: https://tavily.com) ---
+TAVILY_API_KEY=tvly-...your-key
+
+# --- Email delivery via Gmail app password ---
+# https://myaccount.google.com/apppasswords  (needs 2-Step Verification on)
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=you@gmail.com          # sender account
+SMTP_PASS=abcd efgh ijkl mnop    # 16-char app password, NOT your login password
+NEWSLETTER_FROM_EMAIL=you@gmail.com
+NEWSLETTER_TO_EMAIL=you@gmail.com   # default recipient when none is given
+NEWSLETTER_DEMO_MODE=0           # 1 = don't send, just write HTML to debug_newsletters/
+```
+
+Leave `NEWSLETTER_DEMO_MODE=1` if you only want to inspect the output without emailing anyone.
+
+**4. Run the ADK dev UI** (from the repo root):
+
+```bash
+adk web --port 8000            # inside the activated venv
+# or, without activating:
+uv run adk web --port 8000
+```
+
+Open **http://127.0.0.1:8000**, pick the app **`ai_newsletter`**, then in the chat send:
+
+```
+AI model news from the past 7 days, example@gmail.com
+
+The profile/planner/search/summarize/write/verify steps run in order; the left panel
+shows the agent graph and every event. The newsletter is written to `newsletters/`
+(`.md` + `.html`) and, with demo mode off, emailed to `NEWSLETTER_TO_EMAIL`.
+
+Notes for testing:
+- `.env` is read **once at startup** — restart `adk web` after changing it.
+- The recipient comes from the chat message if one is present, otherwise `NEWSLETTER_TO_EMAIL`.
+- A run takes 2–4 minutes (Tavily searches + several LLM calls). Progress is in `logs/ai_newsletter_runtime.log`.
+- A message with fewer than 3 words is refused on purpose (it would otherwise invent a newsletter).
+
+Prefer no UI? Same thing from one command:
+
+```bash
+uv run genl-run --request "EPL news from the past 7 days" --email you@gmail.com --json
+```
+
 ## Requirements
 
 - Python 3.11–3.13 (managed by `uv`; `.python-version` pins 3.13)
@@ -22,15 +104,10 @@ feedback_agent           turns free-text feedback into profile updates
 
 ## Setup
 
-```bash
-uv sync                       # creates .venv, installs from pyproject + uv.lock
-cp .env.example .env          # fill in your keys
-```
-
-`.env` is gitignored. Keys can also be injected per run instead of stored:
+Covered in **Quick start** above. Keys can also be injected per run instead of stored in `.env`:
 
 ```bash
-uv run --env-file ~/.hermes/.env genl-run --request "..."
+uv run --env-file /path/to/your.env genl-run --request "..."
 ```
 
 ## Run it
